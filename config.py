@@ -106,5 +106,22 @@ class Config:
     REMEMBER_COOKIE_SAMESITE = 'Lax'
     REMEMBER_COOKIE_DURATION = 60 * 60 * 24 * 14  # 14 days
 
+    # Header that carries the real visitor IP, used to key rate limits.
+    # Behind a proxy, request.remote_addr is the proxy's address, so every
+    # visitor would share one rate-limit bucket. Railway's edge overwrites
+    # X-Real-IP with the client address (client-sent copies are discarded), so
+    # it is trusted automatically when running on Railway. Elsewhere the default
+    # is the socket address. Only name a header your proxy always overwrites —
+    # otherwise visitors can forge it to dodge limits. Set to "none" to disable.
+    _ON_RAILWAY = any(os.environ.get(v) for v in (
+        'RAILWAY_ENVIRONMENT_NAME', 'RAILWAY_ENVIRONMENT', 'RAILWAY_PROJECT_ID'))
+    _client_ip_header = os.environ.get('CLIENT_IP_HEADER')
+    if _client_ip_header is None:
+        CLIENT_IP_HEADER = 'X-Real-IP' if _ON_RAILWAY else None
+    elif _client_ip_header.strip().lower() in ('', 'none', 'off', 'false'):
+        CLIENT_IP_HEADER = None
+    else:
+        CLIENT_IP_HEADER = _client_ip_header.strip()
+
     # File upload limit (5MB)
     MAX_CONTENT_LENGTH = 5 * 1024 * 1024
