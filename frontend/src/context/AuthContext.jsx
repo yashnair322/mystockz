@@ -71,8 +71,19 @@ export const AuthProvider = ({ children }) => {
     setUser(null);
   };
 
+  // Re-read the signed-in user's details (e.g. after the server saved a new
+  // TradingView ID) so every page sees the current values without a reload.
+  const refreshUser = async () => {
+    try {
+      const response = await api.get('/auth/status');
+      setUser(response.data.authenticated ? response.data.user : null);
+    } catch (error) {
+      console.error("Auth refresh failed", error);
+    }
+  };
+
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, verifyEmail, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, register, verifyEmail, logout, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );

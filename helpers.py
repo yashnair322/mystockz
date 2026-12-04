@@ -410,6 +410,24 @@ Team Mystockz"""
     return _send_email(admin_email, 'New Payment Received - Script Approval Required', body)
 
 
+def send_tradingview_resubmission_email(user_email, script_name, tradingview_id):
+    admin_email = current_app.config.get('ADMIN_EMAIL', 'admin@example.com')
+    body = f"""
+Dear Admin,
+
+A buyer whose access was rejected has submitted a corrected TradingView ID:
+
+User Email: {user_email}
+Indicator: {script_name}
+New TradingView ID: {tradingview_id}
+
+Please review and approve the access in the admin dashboard.
+
+Best regards,
+Team Mystockz"""
+    return _send_email(admin_email, 'TradingView ID Resubmitted - Approval Required', body)
+
+
 def send_approval_email(user_email, script_name):
     body = f"""
 Dear Sir/Madam,
