@@ -340,7 +340,7 @@ const Dashboard = () => {
                     <h4>{purchase.script_name}</h4>
                     <span className={`status-badge ${purchase.approval_status}`}>
                       {purchase.approval_status === 'approved' ? <CheckCircle size={14} /> : <Clock size={14} />}
-                      {purchase.approval_status}
+                      {purchase.approval_status === 'revoked' ? 'access ended' : purchase.approval_status}
                     </span>
                   </div>
                   

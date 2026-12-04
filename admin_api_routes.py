@@ -135,6 +135,14 @@ def get_dashboard_stats():
     order_count = Order.query.filter_by(status='completed').count()
     pending_approvals = UserScript.query.filter_by(approval_status='pending').count()
     pending_demo_requests = DemoRequest.query.filter_by(status='pending').count()
+    # Approved access whose subscription has ended — still to be removed on TradingView.
+    # expires_at is stored as naive UTC, so compare against naive UTC.
+    now_utc_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    expired_access = UserScript.query.filter(
+        UserScript.approval_status == 'approved',
+        UserScript.expires_at.isnot(None),
+        UserScript.expires_at < now_utc_naive,
+    ).count()
     total_revenue = db.session.query(db.func.sum(Order.total_amount)).filter_by(status='completed').scalar() or 0
 
     recent_orders = Order.query.order_by(Order.created_at.desc()).limit(5).all()
@@ -147,6 +155,7 @@ def get_dashboard_stats():
             'order_count': order_count,
             'pending_approvals': pending_approvals,
             'pending_demo_requests': pending_demo_requests,
+            'expired_access': expired_access,
             'total_revenue': float(total_revenue),
         },
         'recent_orders': [{
@@ -390,17 +399,24 @@ def get_orders():
 @admin_required_api
 def get_approvals():
     approvals = UserScript.query.order_by(UserScript.created_at.desc()).all()
-    return jsonify({
-        'success': True,
-        'approvals': [{
+    result = []
+    for a in approvals:
+        expired = a.is_subscription_expired()
+        result.append({
             'id': a.id,
             'user_email': a.user.email if a.user else None,
             'script_name': a.script.name if a.script else None,
             'tradingview_id': a.tradingview_id,
             'status': a.approval_status,
             'created_at': a.created_at.isoformat(),
-        } for a in approvals]
-    })
+            'subscription_type': a.subscription_type,
+            'expires_at': a.expires_at.isoformat() if a.expires_at else None,
+            'is_expired': expired,
+            # Approved on TradingView but the subscription has run out: the admin
+            # must remove the access on TradingView, then mark it revoked here.
+            'needs_removal': a.approval_status == 'approved' and expired,
+        })
+    return jsonify({'success': True, 'approvals': result})
 
 
 @admin_api_bp.route('/approvals/<int:approval_id>', methods=['POST'])
@@ -410,8 +426,20 @@ def update_approval(approval_id):
     data = request.get_json(silent=True) or {}
     action = data.get('action')
 
-    if action not in ('approve', 'reject'):
+    if action not in ('approve', 'reject', 'revoke'):
         return jsonify({'success': False, 'message': 'Invalid action'}), 400
+
+    if action == 'revoke':
+        # Recorded after the admin has removed the user's access on TradingView
+        # (normally because the subscription expired).
+        if approval.approval_status != 'approved':
+            return jsonify({'success': False, 'message': 'Only approved access can be revoked.'}), 400
+        approval.approval_status = 'revoked'
+        db.session.commit()
+        return jsonify({'success': True, 'message': 'Access marked as removed.'})
+
+    if approval.approval_status != 'pending':
+        return jsonify({'success': False, 'message': 'This request has already been handled.'}), 400
 
     if action == 'approve':
         approval.approval_status = 'approved'
