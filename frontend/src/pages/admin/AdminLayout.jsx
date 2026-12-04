@@ -8,9 +8,11 @@ const AdminLayout = () => {
   const { user, loading } = useAuth();
   const location = useLocation();
 
-  if (!user || !user.is_admin) return <Navigate to="/" />;
-
+  // Wait for the auth check to finish before deciding — otherwise a page
+  // refresh sees user=null for a moment and bounces the admin to "/".
   if (loading) return <div className="loader-container"><div className="loader"></div></div>;
+
+  if (!user || !user.is_admin) return <Navigate to="/" />;
 
   return (
     <div className="admin-container">
