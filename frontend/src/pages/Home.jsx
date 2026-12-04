@@ -9,6 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import api, { friendlyError } from '../utils/api';
 import TradingHeroBackground from '../components/TradingHeroBackground';
+import DemoRequestModal from '../components/DemoRequestModal';
 import '../styles/Home.css';
 
 /* Magnetic button — pulls toward cursor */
@@ -83,7 +84,9 @@ const Home = () => {
   const [demoSubmitting, setDemoSubmitting] = useState(null);
   const [demoRequested, setDemoRequested] = useState(new Set());
   const [demoToast, setDemoToast] = useState('');
-  const { user } = useAuth();
+  const [demoTarget, setDemoTarget] = useState(null);   // { key, script } while the dialog is open
+  const [demoError, setDemoError] = useState('');
+  const { user, refreshUser } = useAuth();
   const navigate = useNavigate();
   const tilt = useCard3DTilt();
   const parallaxRef = useRef(null);
@@ -214,27 +217,42 @@ const Home = () => {
     setTimeout(() => setDemoToast(''), 4000);
   };
 
-  const requestDemo = async (script = null) => {
+  // Opens the TradingView-ID dialog; the request is sent from submitDemo.
+  const requestDemo = (script = null) => {
     if (!user) { navigate('/login'); return; }
     const key = script?.id ?? 'platform';
     if (demoRequested.has(key)) return;
+    setDemoError('');
+    setDemoTarget({ key, script });
+  };
+
+  const submitDemo = async (tradingviewId) => {
+    if (!demoTarget) return;
+    const { key, script } = demoTarget;
     setDemoSubmitting(key);
+    setDemoError('');
     try {
-      const payload = script?.id ? { script_id: script.id } : {};
+      const payload = { tradingview_id: tradingviewId };
+      if (script?.id) payload.script_id = script.id;
       const res = await api.post('/demo-requests', payload);
       if (res.data.success) {
         setDemoRequested(prev => new Set([...prev, key]));
+        setDemoTarget(null);
+        refreshUser();  // the server saved this TradingView ID to the profile
         showDemoToast(script
           ? `Demo requested for ${script.name}. Our team will reach out shortly.`
           : 'Demo request received. Our team will reach out shortly.');
       } else {
-        showDemoToast(friendlyError({ response: { data: res.data } }, 'Could not submit your request. Please try again.'));
+        setDemoError(friendlyError({ response: { data: res.data } }, 'Could not submit your request. Please try again.'));
       }
     } catch (err) {
       if (err.response?.data?.already_requested) {
         setDemoRequested(prev => new Set([...prev, key]));
+        setDemoTarget(null);
+        showDemoToast(friendlyError(err, 'You have already requested a demo for this resource.'));
+      } else {
+        setDemoError(friendlyError(err, 'Could not submit your request. Please try again.'));
       }
-      showDemoToast(friendlyError(err, 'Could not submit your request. Please try again.'));
     } finally {
       setDemoSubmitting(null);
     }
@@ -526,6 +544,16 @@ const Home = () => {
           </div>
         </motion.div>
       </section>
+
+      <DemoRequestModal
+        open={!!demoTarget}
+        title={demoTarget?.script?.name}
+        initialTvId={user?.tradingview_id || ''}
+        submitting={demoSubmitting !== null}
+        error={demoError}
+        onSubmit={submitDemo}
+        onClose={() => setDemoTarget(null)}
+      />
 
       <AnimatePresence>
         {demoToast && (
