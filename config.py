@@ -82,6 +82,9 @@ class Config:
     # Razorpay configuration
     RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', 'placeholder_key_id')
     RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', 'placeholder_key_secret')
+    # Secret set on the Razorpay dashboard webhook (Settings → Webhooks). Used to
+    # verify /api/checkout/webhook calls; the webhook is refused while it is unset.
+    RAZORPAY_WEBHOOK_SECRET = os.environ.get('RAZORPAY_WEBHOOK_SECRET')
 
     # Admin email for notifications
     ADMIN_EMAIL = os.environ.get('ADMIN_EMAIL', 'admin@example.com')

@@ -13,7 +13,7 @@ from flask_wtf.csrf import generate_csrf
 from sqlalchemy.exc import IntegrityError
 
 from models import Script, User, Admin, Cart, CartItem, Order, OrderItem, UserScript, Contact, DemoRequest, Comment
-from app import db, limiter
+from app import db, limiter, csrf
 from helpers import (
     generate_verification_code, send_verification_email, get_cart_total,
     create_razorpay_order, hash_otp, verify_otp, validate_password_complexity,
@@ -1062,6 +1062,148 @@ def create_checkout_order():
         return jsonify({'success': False, 'message': 'Technical difficulties creating order.'}), 503
 
 
+def _fulfill_order(order, razorpay_payment_id):
+    """Mark a paid order completed and create its pending access rows.
+
+    Shared by the browser callback (/checkout/verify) and the Razorpay webhook,
+    so a payment is honoured even if the buyer closes the tab right after paying.
+    Idempotent: skips access rows that already exist. The caller holds a row
+    lock on the order and commits. Returns the names of newly granted scripts.
+    """
+    order.razorpay_payment_id = razorpay_payment_id
+    order.status = 'completed'
+    user = order.user
+
+    granted_script_names = []
+    for order_item in order.items:
+        existing_us = UserScript.query.filter_by(
+            user_id=order.user_id,
+            script_id=order_item.script_id,
+            order_id=order.id,
+        ).first()
+        if existing_us:
+            continue
+
+        expires_at = datetime.now(timezone.utc) + (
+            timedelta(days=365) if order_item.subscription_type == 'yearly' else timedelta(days=30)
+        )
+        db.session.add(UserScript(
+            user_id=order.user_id,
+            script_id=order_item.script_id,
+            order_id=order.id,
+            approval_status='pending',
+            tradingview_id=user.tradingview_id if user else None,
+            subscription_type=order_item.subscription_type,
+            expires_at=expires_at,
+        ))
+        s = Script.query.get(order_item.script_id)
+        if s:
+            granted_script_names.append(s.name)
+
+    # Remove only the purchased scripts from the cart — the buyer may have added
+    # something new since starting checkout (relevant when the webhook runs later).
+    cart = Cart.query.filter_by(user_id=order.user_id).first()
+    purchased_ids = [oi.script_id for oi in order.items]
+    if cart and purchased_ids:
+        CartItem.query.filter(
+            CartItem.cart_id == cart.id,
+            CartItem.script_id.in_(purchased_ids),
+        ).delete(synchronize_session=False)
+
+    return granted_script_names
+
+
+def _notify_admin_of_payment(user_email, script_names, total_amount):
+    """Email the admin about a new payment, off the request thread. Takes plain
+    values so the worker never touches a detached SQLAlchemy session."""
+    if not script_names:
+        return
+    from threading import Thread
+    app_obj = current_app._get_current_object()
+
+    def _notify(app, email, names, amount):
+        with app.app_context():
+            from helpers import send_payment_notification_email
+            for name in names:
+                try:
+                    send_payment_notification_email(email, name, amount)
+                except Exception:
+                    logger.exception("Error sending payment notification email")
+
+    Thread(target=_notify, args=(app_obj, user_email, list(script_names), total_amount), daemon=True).start()
+
+
+@api_bp.route('/checkout/webhook', methods=['POST'])
+@csrf.exempt
+@limiter.exempt
+def razorpay_webhook():
+    """Server-to-server payment confirmation from Razorpay.
+
+    Configure in the Razorpay dashboard (Settings → Webhooks):
+      URL:    https://www.mystockz.in/api/checkout/webhook
+      Secret: the same value as RAZORPAY_WEBHOOK_SECRET
+      Events: payment.captured, order.paid
+    Authenticated by the HMAC signature, not by session/CSRF.
+    """
+    secret = current_app.config.get('RAZORPAY_WEBHOOK_SECRET')
+    if not secret:
+        logger.error("Razorpay webhook received but RAZORPAY_WEBHOOK_SECRET is not set.")
+        return jsonify({'success': False}), 503
+
+    signature = request.headers.get('X-Razorpay-Signature', '')
+    body = request.get_data(as_text=True)
+    try:
+        client = razorpay.Client(
+            auth=(current_app.config['RAZORPAY_KEY_ID'], current_app.config['RAZORPAY_KEY_SECRET'])
+        )
+        client.utility.verify_webhook_signature(body, signature, secret)
+    except razorpay.errors.SignatureVerificationError:
+        logger.warning("Razorpay webhook signature verification failed.")
+        return jsonify({'success': False}), 400
+
+    payload = request.get_json(silent=True) or {}
+    event = payload.get('event')
+    if event not in ('payment.captured', 'order.paid'):
+        return jsonify({'success': True, 'ignored': True})
+
+    payment = ((payload.get('payload') or {}).get('payment') or {}).get('entity') or {}
+    razorpay_order_id = payment.get('order_id')
+    razorpay_payment_id = payment.get('id')
+    if not razorpay_order_id or not razorpay_payment_id:
+        return jsonify({'success': True, 'ignored': True})
+
+    try:
+        order = (Order.query.filter_by(razorpay_order_id=razorpay_order_id)
+                 .with_for_update().first())
+        if not order:
+            # Not one of ours (or created elsewhere) — acknowledge so Razorpay stops retrying.
+            logger.warning("Razorpay webhook for unknown order.")
+            return jsonify({'success': True, 'ignored': True})
+        if order.status == 'completed':
+            db.session.rollback()
+            return jsonify({'success': True, 'message': 'Already processed.'})
+
+        expected_paise = int(round(float(order.total_amount) * 100))
+        if payment.get('amount') is not None and int(payment['amount']) != expected_paise:
+            logger.error(f"Razorpay webhook amount mismatch for order {order.id}.")
+            db.session.rollback()
+            return jsonify({'success': False}), 400
+
+        granted_script_names = _fulfill_order(order, razorpay_payment_id)
+        order_total = float(order.total_amount)
+        user_email = order.user.email if order.user else ''
+        db.session.commit()
+        logger.info(f"Order {order.id} fulfilled via Razorpay webhook.")
+
+        _notify_admin_of_payment(user_email, granted_script_names, order_total)
+        return jsonify({'success': True})
+    except Exception:
+        db.session.rollback()
+        logger.exception("Razorpay webhook processing error")
+        # 500 → Razorpay retries later.
+        return jsonify({'success': False}), 500
+
+
 @api_bp.route('/checkout/verify', methods=['POST'])
 @login_required
 @limiter.limit("20 per minute")
@@ -1086,67 +1228,22 @@ def verify_payment():
         # Raises if signature invalid → exception path returns generic failure.
         client.utility.verify_payment_signature(params_dict)
 
-        order = Order.query.filter_by(razorpay_order_id=razorpay_order_id).first()
+        # Lock the order row: the Razorpay webhook may be fulfilling it at the same time.
+        order = (Order.query.filter_by(razorpay_order_id=razorpay_order_id)
+                 .with_for_update().first())
         if not order or order.user_id != current_user.id:
             return jsonify({'success': False, 'message': 'Order not found'}), 404
 
         if order.status == 'completed':
+            db.session.rollback()  # release the row lock
             return jsonify({'success': True, 'message': 'Payment already processed.'})
 
-        order.razorpay_payment_id = razorpay_payment_id
-        order.status = 'completed'
-
-        granted_script_names = []
-        for order_item in order.items:
-            existing_us = UserScript.query.filter_by(
-                user_id=current_user.id,
-                script_id=order_item.script_id,
-                order_id=order.id,
-            ).first()
-            if existing_us:
-                continue
-
-            expires_at = datetime.now(timezone.utc) + (
-                timedelta(days=365) if order_item.subscription_type == 'yearly' else timedelta(days=30)
-            )
-            user_script = UserScript(
-                user_id=current_user.id,
-                script_id=order_item.script_id,
-                order_id=order.id,
-                approval_status='pending',
-                tradingview_id=current_user.tradingview_id,
-                subscription_type=order_item.subscription_type,
-                expires_at=expires_at,
-            )
-            db.session.add(user_script)
-            s = Script.query.get(order_item.script_id)
-            if s:
-                granted_script_names.append(s.name)
-
-        cart = Cart.query.filter_by(user_id=current_user.id).first()
-        if cart:
-            CartItem.query.filter_by(cart_id=cart.id).delete()
-
+        granted_script_names = _fulfill_order(order, razorpay_payment_id)
         order_total = float(order.total_amount)
         user_email = current_user.email
         db.session.commit()
 
-        # Notify admin out-of-band. Pre-extract everything we need before launching the thread
-        # so we don't depend on a detached SQLAlchemy session inside the worker.
-        from threading import Thread
-        app_obj = current_app._get_current_object()
-
-        def _notify(app, email, names, total_amount):
-            with app.app_context():
-                from helpers import send_payment_notification_email
-                for name in names:
-                    try:
-                        send_payment_notification_email(email, name, total_amount)
-                    except Exception:
-                        logger.exception("Error sending payment notification email")
-
-        Thread(target=_notify, args=(app_obj, user_email, list(granted_script_names), order_total), daemon=True).start()
-
+        _notify_admin_of_payment(user_email, granted_script_names, order_total)
         return jsonify({'success': True, 'message': 'Payment verified successfully!'})
 
     except razorpay.errors.SignatureVerificationError:
