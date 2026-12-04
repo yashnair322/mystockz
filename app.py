@@ -53,10 +53,13 @@ def _migrate_added_columns():
     """
     from sqlalchemy import inspect, text
 
+    # A column type may be a dict keyed by dialect name ('default' = fallback).
     expected = {
         'users':        [('session_token', 'VARCHAR(64)')],
         'admins':       [('session_token', 'VARCHAR(64)')],
         'user_scripts': [('approved_by',  'INTEGER')],
+        'scripts':      [('image_data', {'postgresql': 'BYTEA', 'default': 'BLOB'}),
+                         ('image_mime', 'VARCHAR(32)')],
     }
     try:
         inspector = inspect(db.engine)
@@ -74,6 +77,8 @@ def _migrate_added_columns():
         for col_name, col_type in cols:
             if col_name in existing:
                 continue
+            if isinstance(col_type, dict):
+                col_type = col_type.get(dialect, col_type['default'])
             try:
                 with db.engine.begin() as conn:
                     if dialect == 'postgresql':

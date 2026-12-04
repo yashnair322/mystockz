@@ -4,6 +4,7 @@ import hmac
 from datetime import datetime, timezone
 from app import db
 from flask_login import UserMixin
+from sqlalchemy.orm import deferred
 from werkzeug.security import generate_password_hash, check_password_hash
 import logging
 
@@ -108,6 +109,11 @@ class Script(db.Model):
     price_monthly = db.Column(db.Float, nullable=False)
     price_yearly = db.Column(db.Float, nullable=False)
     image_url = db.Column(db.String(256))
+    # Uploaded image bytes live in the DB (not on local disk, which is wiped on
+    # each redeploy). Deferred so list queries don't load them; served by
+    # GET /api/scripts/<id>/image, which image_url points at.
+    image_data = deferred(db.Column(db.LargeBinary))
+    image_mime = db.Column(db.String(32))
     features = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
