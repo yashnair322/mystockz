@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { Users, ShoppingBag, DollarSign, CheckCircle, PlayCircle } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Users, ShoppingBag, DollarSign, CheckCircle, PlayCircle, UserX } from 'lucide-react';
 import api from '../../utils/api';
 
 const AdminDashboard = () => {
@@ -76,6 +77,16 @@ const AdminDashboard = () => {
             <h3>Pending Demos</h3>
             <p>{data.stats.pending_demo_requests ?? 0}</p>
           </div>
+        </motion.div>
+
+        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.6 }} className="admin-stat-card">
+          <Link to="/admin/approvals" style={{ display: 'contents', color: 'inherit', textDecoration: 'none' }}>
+            <div className="stat-icon approvals"><UserX size={24} /></div>
+            <div className="stat-details">
+              <h3>Expired – Remove Access</h3>
+              <p style={{ color: data.stats.expired_access ? '#f87171' : undefined }}>{data.stats.expired_access ?? 0}</p>
+            </div>
+          </Link>
         </motion.div>
       </div>
 
