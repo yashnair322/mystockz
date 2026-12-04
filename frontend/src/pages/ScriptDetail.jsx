@@ -14,7 +14,7 @@ import '../styles/ScriptDetail.css';
 const ScriptDetail = () => {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
 
   const [script, setScript] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -165,6 +165,7 @@ const ScriptDetail = () => {
       const res = await api.post('/demo-requests', { script_id: parseInt(id), tradingview_id: tvId.trim() });
       if (res.data.success) {
         setDemoRequested(true);
+        refreshUser();  // the server saved this TradingView ID to the profile
         showToast(`Demo requested for ${script.name}. Our team will reach out shortly.`);
       } else {
         showToast(friendlyError({ response: { data: res.data } }, 'Could not submit your request. Please try again.'));
