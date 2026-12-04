@@ -41,7 +41,27 @@ class Base(DeclarativeBase):
 db = SQLAlchemy(model_class=Base)
 login_manager = LoginManager()
 csrf = CSRFProtect()
-limiter = Limiter(key_func=get_remote_address, default_limits=["1000 per day", "60 per minute"])
+def client_ip():
+    """The visitor's IP address, used as the rate-limit key.
+
+    Uses the trusted proxy header named by CLIENT_IP_HEADER (X-Real-IP on
+    Railway) when it holds a valid IP; otherwise the socket address. Without
+    this, every visitor behind the proxy shared the proxy's rate-limit bucket.
+    """
+    import ipaddress
+    from flask import current_app
+    header = current_app.config.get('CLIENT_IP_HEADER')
+    if header:
+        raw = (request.headers.get(header) or '').split(',')[0].strip()
+        if raw:
+            try:
+                return str(ipaddress.ip_address(raw))
+            except ValueError:
+                logger.warning(f"Ignoring malformed {header} header for rate limiting.")
+    return get_remote_address()
+
+
+limiter = Limiter(key_func=client_ip, default_limits=["1000 per day", "60 per minute"])
 
 
 def _migrate_added_columns():
