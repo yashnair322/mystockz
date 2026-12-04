@@ -6,7 +6,6 @@ from functools import wraps
 from urllib.parse import urlparse
 
 from flask import Blueprint, jsonify, request, session, current_app
-from werkzeug.utils import secure_filename
 
 from models import Admin, User, Script, Order, UserScript, DemoRequest
 from app import db
@@ -24,8 +23,8 @@ MAX_IMAGE_URL_LEN = 256
 # Limit a single uploaded image to 5 MB (the global MAX_CONTENT_LENGTH also caps this).
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
-# Map detected image kind → safe extension we'll write to disk.
-_IMAGE_EXT = {'jpg': '.jpg', 'png': '.png', 'gif': '.gif'}
+# Map detected image kind → the Content-Type we serve it with.
+_IMAGE_MIME = {'jpg': 'image/jpeg', 'png': 'image/png', 'gif': 'image/gif'}
 
 
 def admin_required_api(f):
@@ -90,33 +89,39 @@ def _parse_price(raw, field_name):
     return val, None
 
 
-def _save_uploaded_image(file_storage, base_name):
-    """Validate by magic bytes, enforce size, write under static/uploads/scripts.
-    Returns (image_url, error_msg)."""
-    # Enforce size by streaming-read up to limit (also gated by MAX_CONTENT_LENGTH).
+def _read_uploaded_image(file_storage):
+    """Validate an upload by magic bytes and size. Returns (bytes, mime, error_msg).
+
+    The bytes are stored on the Script row rather than on local disk: hosts like
+    Railway wipe the container filesystem on every redeploy, which used to make
+    uploaded images disappear.
+    """
+    # Enforce size (also gated by MAX_CONTENT_LENGTH).
     file_storage.stream.seek(0, os.SEEK_END)
     size = file_storage.stream.tell()
     file_storage.stream.seek(0)
     if size <= 0:
-        return None, 'Uploaded file is empty.'
+        return None, None, 'Uploaded file is empty.'
     if size > MAX_IMAGE_BYTES:
-        return None, 'Uploaded file is too large.'
+        return None, None, 'Uploaded file is too large.'
 
     kind = detect_image_type(file_storage)
-    if kind not in _IMAGE_EXT:
-        return None, 'Invalid image. Only JPG, PNG, or GIF are allowed.'
-    ext = _IMAGE_EXT[kind]
+    if kind not in _IMAGE_MIME:
+        return None, None, 'Invalid image. Only JPG, PNG, or GIF are allowed.'
 
-    safe_base = (base_name or 'script').lower().replace(' ', '_')
-    new_filename = secure_filename(f"{safe_base}_{int(datetime.now(timezone.utc).timestamp())}{ext}")
-    if not new_filename:
-        new_filename = f"script_{int(datetime.now(timezone.utc).timestamp())}{ext}"
+    data = file_storage.stream.read()
+    file_storage.stream.seek(0)
+    return data, _IMAGE_MIME[kind], None
 
-    upload_dir = os.path.join(current_app.root_path, 'static', 'uploads', 'scripts')
-    os.makedirs(upload_dir, exist_ok=True)
-    file_path = os.path.join(upload_dir, new_filename)
-    file_storage.save(file_path)
-    return f'/static/uploads/scripts/{new_filename}', None
+
+def _store_script_image(script, data, mime):
+    """Attach uploaded image bytes to a script and point image_url at the API
+    route. The ?v= stamp changes on every upload, so browsers that cached the
+    old image (served as immutable) fetch the new one. Needs script.id set."""
+    script.image_data = data
+    script.image_mime = mime
+    stamp = int(datetime.now(timezone.utc).timestamp())
+    script.image_url = f'/api/scripts/{script.id}/image?v={stamp}'
 
 
 def _form_truthy(value):
@@ -135,6 +140,14 @@ def get_dashboard_stats():
     order_count = Order.query.filter_by(status='completed').count()
     pending_approvals = UserScript.query.filter_by(approval_status='pending').count()
     pending_demo_requests = DemoRequest.query.filter_by(status='pending').count()
+    # Approved access whose subscription has ended — still to be removed on TradingView.
+    # expires_at is stored as naive UTC, so compare against naive UTC.
+    now_utc_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    expired_access = UserScript.query.filter(
+        UserScript.approval_status == 'approved',
+        UserScript.expires_at.isnot(None),
+        UserScript.expires_at < now_utc_naive,
+    ).count()
     total_revenue = db.session.query(db.func.sum(Order.total_amount)).filter_by(status='completed').scalar() or 0
 
     recent_orders = Order.query.order_by(Order.created_at.desc()).limit(5).all()
@@ -147,6 +160,7 @@ def get_dashboard_stats():
             'order_count': order_count,
             'pending_approvals': pending_approvals,
             'pending_demo_requests': pending_demo_requests,
+            'expired_access': expired_access,
             'total_revenue': float(total_revenue),
         },
         'recent_orders': [{
@@ -163,6 +177,12 @@ def get_dashboard_stats():
 @admin_required_api
 def get_users():
     users = User.query.all()
+    # One grouped query for every user's purchase count (avoids N+1 lookups).
+    purchase_counts = dict(
+        db.session.query(UserScript.user_id, db.func.count(UserScript.id))
+        .group_by(UserScript.user_id)
+        .all()
+    )
     return jsonify({
         'success': True,
         'users': [{
@@ -173,6 +193,7 @@ def get_users():
             'last_name': u.last_name,
             'is_active': u.is_active,
             'created_at': u.created_at.isoformat(),
+            'purchases_count': purchase_counts.get(u.id, 0),
         } for u in users]
     })
 
@@ -237,12 +258,12 @@ def add_script():
         return jsonify({'success': False, 'message': err}), 400
 
     image_url = ''
+    image_data = image_mime = None
     uploaded = request.files.get('image')
     if uploaded and uploaded.filename:
-        url, err = _save_uploaded_image(uploaded, name)
+        image_data, image_mime, err = _read_uploaded_image(uploaded)
         if err:
             return jsonify({'success': False, 'message': err}), 400
-        image_url = url
     else:
         url_form = (request.form.get('image_url') or '').strip()
         if url_form:
@@ -260,6 +281,9 @@ def add_script():
         is_active=is_active,
     )
     db.session.add(script)
+    if image_data:
+        db.session.flush()  # assigns script.id for the image URL
+        _store_script_image(script, image_data, image_mime)
     db.session.commit()
 
     if script.is_active:
@@ -296,11 +320,11 @@ def edit_script(script_id):
     # Image: either new upload, or new URL, or unchanged.
     uploaded = request.files.get('image')
     new_image_url = None
+    new_image_data = new_image_mime = None
     if uploaded and uploaded.filename:
-        url, e = _save_uploaded_image(uploaded, new_name)
+        new_image_data, new_image_mime, e = _read_uploaded_image(uploaded)
         if e:
             return jsonify({'success': False, 'message': e}), 400
-        new_image_url = url
     else:
         url_form = request.form.get('image_url')
         if url_form is not None:
@@ -316,8 +340,13 @@ def edit_script(script_id):
     script.price_yearly = price_yearly
     script.features = new_features or None
     script.is_active = new_is_active
-    if new_image_url is not None:
+    if new_image_data:
+        _store_script_image(script, new_image_data, new_image_mime)
+    elif new_image_url is not None:
+        # Switched to an external image — drop any stored upload.
         script.image_url = new_image_url
+        script.image_data = None
+        script.image_mime = None
     script.updated_at = datetime.now(timezone.utc)
     db.session.commit()
 
@@ -383,17 +412,24 @@ def get_orders():
 @admin_required_api
 def get_approvals():
     approvals = UserScript.query.order_by(UserScript.created_at.desc()).all()
-    return jsonify({
-        'success': True,
-        'approvals': [{
+    result = []
+    for a in approvals:
+        expired = a.is_subscription_expired()
+        result.append({
             'id': a.id,
             'user_email': a.user.email if a.user else None,
             'script_name': a.script.name if a.script else None,
             'tradingview_id': a.tradingview_id,
             'status': a.approval_status,
             'created_at': a.created_at.isoformat(),
-        } for a in approvals]
-    })
+            'subscription_type': a.subscription_type,
+            'expires_at': a.expires_at.isoformat() if a.expires_at else None,
+            'is_expired': expired,
+            # Approved on TradingView but the subscription has run out: the admin
+            # must remove the access on TradingView, then mark it revoked here.
+            'needs_removal': a.approval_status == 'approved' and expired,
+        })
+    return jsonify({'success': True, 'approvals': result})
 
 
 @admin_api_bp.route('/approvals/<int:approval_id>', methods=['POST'])
@@ -403,8 +439,20 @@ def update_approval(approval_id):
     data = request.get_json(silent=True) or {}
     action = data.get('action')
 
-    if action not in ('approve', 'reject'):
+    if action not in ('approve', 'reject', 'revoke'):
         return jsonify({'success': False, 'message': 'Invalid action'}), 400
+
+    if action == 'revoke':
+        # Recorded after the admin has removed the user's access on TradingView
+        # (normally because the subscription expired).
+        if approval.approval_status != 'approved':
+            return jsonify({'success': False, 'message': 'Only approved access can be revoked.'}), 400
+        approval.approval_status = 'revoked'
+        db.session.commit()
+        return jsonify({'success': True, 'message': 'Access marked as removed.'})
+
+    if approval.approval_status != 'pending':
+        return jsonify({'success': False, 'message': 'This request has already been handled.'}), 400
 
     if action == 'approve':
         approval.approval_status = 'approved'

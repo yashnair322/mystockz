@@ -340,7 +340,7 @@ const Dashboard = () => {
                     <h4>{purchase.script_name}</h4>
                     <span className={`status-badge ${purchase.approval_status}`}>
                       {purchase.approval_status === 'approved' ? <CheckCircle size={14} /> : <Clock size={14} />}
-                      {purchase.approval_status}
+                      {purchase.approval_status === 'revoked' ? 'access ended' : purchase.approval_status}
                     </span>
                   </div>
                   
@@ -358,23 +358,33 @@ const Dashboard = () => {
                     <label>TradingView ID:</label>
                     {editingId === purchase.id ? (
                       <div className="tv-id-edit">
-                        <input 
-                          type="text" 
-                          value={tvId} 
+                        <input
+                          type="text"
+                          value={tvId}
                           onChange={(e) => setTvId(e.target.value)}
-                          placeholder="Enter ID"
+                          placeholder="Enter corrected ID"
+                          maxLength={128}
                         />
-                        <button onClick={() => updateTradingViewId(purchase.id)} className="save-btn">
+                        <button onClick={() => updateTradingViewId(purchase.id)} className="save-btn" title="Save and resubmit for approval">
                           <Save size={16} />
                         </button>
                       </div>
                     ) : (
                       <div className="tv-id-display">
                         <span>{purchase.tradingview_id || 'Not set'}</span>
-                        <button onClick={() => { setEditingId(purchase.id); setTvId(purchase.tradingview_id || ''); }} className="edit-link">
-                          Edit
-                        </button>
+                        {/* The ID is locked after payment; it can only be corrected
+                            after the admin rejects it, which resubmits it for approval. */}
+                        {purchase.approval_status === 'rejected' && (
+                          <button onClick={() => { setEditingId(purchase.id); setTvId(purchase.tradingview_id || ''); }} className="edit-link">
+                            Correct &amp; resubmit
+                          </button>
+                        )}
                       </div>
+                    )}
+                    {purchase.approval_status === 'rejected' && (
+                      <small style={{ display: 'block', marginTop: '0.4rem', color: '#fca5a5' }}>
+                        Access was rejected. Please correct your TradingView ID to resubmit it for approval.
+                      </small>
                     )}
                   </div>
                 </motion.div>
