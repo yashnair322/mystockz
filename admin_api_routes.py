@@ -6,7 +6,6 @@ from functools import wraps
 from urllib.parse import urlparse
 
 from flask import Blueprint, jsonify, request, session, current_app
-from werkzeug.utils import secure_filename
 
 from models import Admin, User, Script, Order, UserScript, DemoRequest
 from app import db
@@ -24,8 +23,8 @@ MAX_IMAGE_URL_LEN = 256
 # Limit a single uploaded image to 5 MB (the global MAX_CONTENT_LENGTH also caps this).
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
-# Map detected image kind → safe extension we'll write to disk.
-_IMAGE_EXT = {'jpg': '.jpg', 'png': '.png', 'gif': '.gif'}
+# Map detected image kind → the Content-Type we serve it with.
+_IMAGE_MIME = {'jpg': 'image/jpeg', 'png': 'image/png', 'gif': 'image/gif'}
 
 
 def admin_required_api(f):
@@ -90,33 +89,39 @@ def _parse_price(raw, field_name):
     return val, None
 
 
-def _save_uploaded_image(file_storage, base_name):
-    """Validate by magic bytes, enforce size, write under static/uploads/scripts.
-    Returns (image_url, error_msg)."""
-    # Enforce size by streaming-read up to limit (also gated by MAX_CONTENT_LENGTH).
+def _read_uploaded_image(file_storage):
+    """Validate an upload by magic bytes and size. Returns (bytes, mime, error_msg).
+
+    The bytes are stored on the Script row rather than on local disk: hosts like
+    Railway wipe the container filesystem on every redeploy, which used to make
+    uploaded images disappear.
+    """
+    # Enforce size (also gated by MAX_CONTENT_LENGTH).
     file_storage.stream.seek(0, os.SEEK_END)
     size = file_storage.stream.tell()
     file_storage.stream.seek(0)
     if size <= 0:
-        return None, 'Uploaded file is empty.'
+        return None, None, 'Uploaded file is empty.'
     if size > MAX_IMAGE_BYTES:
-        return None, 'Uploaded file is too large.'
+        return None, None, 'Uploaded file is too large.'
 
     kind = detect_image_type(file_storage)
-    if kind not in _IMAGE_EXT:
-        return None, 'Invalid image. Only JPG, PNG, or GIF are allowed.'
-    ext = _IMAGE_EXT[kind]
+    if kind not in _IMAGE_MIME:
+        return None, None, 'Invalid image. Only JPG, PNG, or GIF are allowed.'
 
-    safe_base = (base_name or 'script').lower().replace(' ', '_')
-    new_filename = secure_filename(f"{safe_base}_{int(datetime.now(timezone.utc).timestamp())}{ext}")
-    if not new_filename:
-        new_filename = f"script_{int(datetime.now(timezone.utc).timestamp())}{ext}"
+    data = file_storage.stream.read()
+    file_storage.stream.seek(0)
+    return data, _IMAGE_MIME[kind], None
 
-    upload_dir = os.path.join(current_app.root_path, 'static', 'uploads', 'scripts')
-    os.makedirs(upload_dir, exist_ok=True)
-    file_path = os.path.join(upload_dir, new_filename)
-    file_storage.save(file_path)
-    return f'/static/uploads/scripts/{new_filename}', None
+
+def _store_script_image(script, data, mime):
+    """Attach uploaded image bytes to a script and point image_url at the API
+    route. The ?v= stamp changes on every upload, so browsers that cached the
+    old image (served as immutable) fetch the new one. Needs script.id set."""
+    script.image_data = data
+    script.image_mime = mime
+    stamp = int(datetime.now(timezone.utc).timestamp())
+    script.image_url = f'/api/scripts/{script.id}/image?v={stamp}'
 
 
 def _form_truthy(value):
@@ -253,12 +258,12 @@ def add_script():
         return jsonify({'success': False, 'message': err}), 400
 
     image_url = ''
+    image_data = image_mime = None
     uploaded = request.files.get('image')
     if uploaded and uploaded.filename:
-        url, err = _save_uploaded_image(uploaded, name)
+        image_data, image_mime, err = _read_uploaded_image(uploaded)
         if err:
             return jsonify({'success': False, 'message': err}), 400
-        image_url = url
     else:
         url_form = (request.form.get('image_url') or '').strip()
         if url_form:
@@ -276,6 +281,9 @@ def add_script():
         is_active=is_active,
     )
     db.session.add(script)
+    if image_data:
+        db.session.flush()  # assigns script.id for the image URL
+        _store_script_image(script, image_data, image_mime)
     db.session.commit()
 
     if script.is_active:
@@ -312,11 +320,11 @@ def edit_script(script_id):
     # Image: either new upload, or new URL, or unchanged.
     uploaded = request.files.get('image')
     new_image_url = None
+    new_image_data = new_image_mime = None
     if uploaded and uploaded.filename:
-        url, e = _save_uploaded_image(uploaded, new_name)
+        new_image_data, new_image_mime, e = _read_uploaded_image(uploaded)
         if e:
             return jsonify({'success': False, 'message': e}), 400
-        new_image_url = url
     else:
         url_form = request.form.get('image_url')
         if url_form is not None:
@@ -332,8 +340,13 @@ def edit_script(script_id):
     script.price_yearly = price_yearly
     script.features = new_features or None
     script.is_active = new_is_active
-    if new_image_url is not None:
+    if new_image_data:
+        _store_script_image(script, new_image_data, new_image_mime)
+    elif new_image_url is not None:
+        # Switched to an external image — drop any stored upload.
         script.image_url = new_image_url
+        script.image_data = None
+        script.image_mime = None
     script.updated_at = datetime.now(timezone.utc)
     db.session.commit()
 

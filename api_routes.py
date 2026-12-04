@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 import razorpay
-from flask import Blueprint, jsonify, request, session, current_app
+from flask import Blueprint, Response, jsonify, request, session, current_app
 from flask_login import login_user, logout_user, current_user, login_required
 from flask_wtf.csrf import generate_csrf
 from sqlalchemy.exc import IntegrityError
@@ -615,6 +615,25 @@ def get_script(script_id):
             raise
         logger.exception("Error fetching single script API")
         return jsonify({'success': False, 'error': 'An internal error occurred.'}), 500
+
+
+@api_bp.route('/scripts/<int:script_id>/image', methods=['GET'])
+@limiter.exempt
+def get_script_image(script_id):
+    """Serve an uploaded script image stored in the database.
+
+    Exempt from rate limiting (pages show several images at once). The URL
+    carries a ?v= stamp that changes on every upload, so the response can be
+    cached as immutable."""
+    row = (db.session.query(Script.image_data, Script.image_mime)
+           .filter(Script.id == script_id).first())
+    if not row or not row.image_data or not row.image_mime:
+        return jsonify({'error': 'Not Found'}), 404
+    return Response(
+        bytes(row.image_data),
+        mimetype=row.image_mime,
+        headers={'Cache-Control': 'public, max-age=31536000, immutable'},
+    )
 
 
 # ---------------------------------------------------------------------------
