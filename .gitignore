@@ -46,3 +46,8 @@ package-lock.json
 frontend/csrf.json
 scratch/pip-audit-cache/
 scratch/tmp/
+
+# Local API-testing leftovers (curl cookie jars, saved tokens)
+frontend/cookies.txt
+frontend/token.txt
+cookies.txt
