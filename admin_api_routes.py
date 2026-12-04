@@ -163,6 +163,12 @@ def get_dashboard_stats():
 @admin_required_api
 def get_users():
     users = User.query.all()
+    # One grouped query for every user's purchase count (avoids N+1 lookups).
+    purchase_counts = dict(
+        db.session.query(UserScript.user_id, db.func.count(UserScript.id))
+        .group_by(UserScript.user_id)
+        .all()
+    )
     return jsonify({
         'success': True,
         'users': [{
@@ -173,6 +179,7 @@ def get_users():
             'last_name': u.last_name,
             'is_active': u.is_active,
             'created_at': u.created_at.isoformat(),
+            'purchases_count': purchase_counts.get(u.id, 0),
         } for u in users]
     })
 
