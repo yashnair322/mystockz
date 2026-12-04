@@ -829,6 +829,15 @@ def update_tradingview_id(user_script_id):
         if user_script.user_id != current_user.id:
             return jsonify({'success': False, 'message': 'Not authorized'}), 403
 
+        # Access is bound to the TradingView ID given at payment. The only time it
+        # may be changed is after the admin rejected it (the rejection email asks
+        # the buyer to correct it); the corrected ID goes back for approval.
+        if user_script.approval_status != 'rejected':
+            return jsonify({
+                'success': False,
+                'message': 'The TradingView ID can only be changed after a request has been rejected.'
+            }), 400
+
         data = request.get_json(silent=True) or {}
         tv_id = (data.get('tradingview_id') or '').strip()
 
@@ -838,8 +847,28 @@ def update_tradingview_id(user_script_id):
             return jsonify({'success': False, 'message': 'TradingView ID is too long.'}), 400
 
         user_script.tradingview_id = tv_id
+        user_script.approval_status = 'pending'
+        user_script.approved_at = None
+        user_script.approved_by = None
+        script_name = user_script.script.name if user_script.script else 'Indicator'
+        user_email = current_user.email
         db.session.commit()
-        return jsonify({'success': True, 'message': 'TradingView ID updated successfully'})
+
+        # Tell the admin there is a corrected ID waiting for approval.
+        from threading import Thread
+        app_obj = current_app._get_current_object()
+
+        def _notify(app, email, name, new_id):
+            with app.app_context():
+                from helpers import send_tradingview_resubmission_email
+                try:
+                    send_tradingview_resubmission_email(email, name, new_id)
+                except Exception:
+                    logger.exception("Error sending resubmission email")
+
+        Thread(target=_notify, args=(app_obj, user_email, script_name, tv_id), daemon=True).start()
+
+        return jsonify({'success': True, 'message': 'TradingView ID updated and sent for approval again.'})
     except Exception as e:
         from werkzeug.exceptions import HTTPException
         if isinstance(e, HTTPException):
