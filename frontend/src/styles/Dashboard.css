@@ -90,6 +90,18 @@
   border: 1px solid rgba(234, 179, 8, 0.2);
 }
 
+.status-badge.rejected {
+  background: rgba(239, 68, 68, 0.1);
+  color: #ef4444;
+  border: 1px solid rgba(239, 68, 68, 0.2);
+}
+
+.status-badge.revoked {
+  background: rgba(148, 163, 184, 0.1);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
 .purchase-details {
   margin-bottom: 1.5rem;
   color: var(--text-secondary);
